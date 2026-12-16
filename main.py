@@ -67,6 +67,7 @@ DEFAULT_PARAMS = {
     "adapt_window": 12,
     "adapt_min_trips": 8,
     "adapt_scale": 1.0,
+    "brake_levels": [(8.5, 1.0), (7.5, 0.6), (0.0, 0.3)],
     "buy_slip_bps": 2500,
     "exit_slip_bps": 10000,
 }
@@ -187,6 +188,25 @@ class Strategy:
                 if q > max_sell:
                     max_sell = q
         return buy_vol, sell_vol, n_buys, len(buyers), price_then, max_sell
+
+    def _brake_scale(self, marks):
+        """Scale order sizes down as equity (cash + close value of positions) falls."""
+        eq = self.cash
+        for mint, (tokens, cost) in self.positions.items():
+            mk = marks.get(mint)
+            if mk is not None and tokens > 0:
+                net = self._sell_net(tokens, _int(mk.get("virtual_quote_reserves")),
+                                     _int(mk.get("virtual_token_reserves")),
+                                     _int(mk.get("real_quote_reserves")))
+                if net > 0:
+                    eq += net
+            else:
+                eq += cost
+        eq_sol = eq / LAMPORTS
+        for floor, scale in self.p["brake_levels"]:
+            if eq_sol >= floor:
+                return scale
+        return 0.2
 
     def _adapt_scale(self):
         if len(self.trip_pnls) >= self.p["adapt_min_trips"] and sum(self.trip_pnls) < 0:
@@ -433,6 +453,7 @@ class Strategy:
                         ms.cooldown_until = self.now + p["cooldown_s"]
 
         # ---- scale-in ladder for held mints ----
+        brake = self._brake_scale(marks)
         cash_avail = self.cash - int(p["cash_reserve_sol"] * LAMPORTS)
         for mint, (tokens, cost) in list(self.positions.items()):
             if len(orders) >= self.max_orders:
@@ -460,7 +481,7 @@ class Strategy:
             if net / cost < rung_ratio:
                 continue
             cap = int(ms.last_rq * p["rq_cap_frac"])
-            spend = min(cap, int(rung_sol * self._adapt_scale() * LAMPORTS),
+            spend = min(cap, int(rung_sol * brake * LAMPORTS),
                         int(p["max_cost_per_mint_sol"] * LAMPORTS) - cost)
             if spend < int(p["min_buy_sol"] * LAMPORTS):
                 continue
@@ -555,7 +576,7 @@ class Strategy:
                 open_slots += 1
             ms = self.mints[mint]
             cap = int(ms.last_rq * p["rq_cap_frac"])
-            spend = min(cap, int(p["probe_sol"] * self._adapt_scale() * LAMPORTS))
+            spend = min(cap, int(p["probe_sol"] * brake * LAMPORTS))
             if spend < int(p["min_buy_sol"] * LAMPORTS):
                 continue
             if spend + self.tx_fee > cash_avail:
